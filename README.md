@@ -96,6 +96,6 @@ To try it, apply the patch to a PhotoCraft checkout at that commit, then:
 
 ## Credits and licences
 
-- PhotoCraft © ArtCraft Team and PhotoCraft contributors (MIT OR Apache-2.0). The licence texts are included here because the patch modifies their files.
+- PhotoCraft © ArtCraft Team and PhotoCraft contributors (MIT OR Apache-2.0). The licence texts are in [`third_party/photocraft/`](third_party/photocraft/) because the patch modifies their files.
 - ArtCraft's name and logos are not covered by those licences and aren't used here.
 - MI-GAN by Picsart AI Research (MIT). Codex is a product of OpenAI; this project isn't affiliated with or endorsed by OpenAI or ArtCraft.
