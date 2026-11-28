@@ -1,0 +1,103 @@
+{
+  "commit": "bcd29e98a8edd24eecef3e8b5a55b21a63980ccf",
+  "desktop_sha256": "3a919dfc61d5d345a9743833488774580f6e3cb4ec91aa80f29d94dd498654f9",
+  "original_fault": "Three original desktop logs show accesskit_consumer 0.39.2 node.rs:999:85 resolving a missing controls target.",
+  "replay": {
+    "before": "Replayed a missing popup reference with the locked consumer and reproduced the identical panic. Scripted clicks by themselves did not consistently trigger the old crash.",
+    "after": "The new output hook kept the reachable target and the locked consumer resolved the relation successfully."
+  },
+  "windows_ui_automation": {
+    "home": {
+      "File": 34,
+      "Edit": 50,
+      "Image": 23,
+      "Layer": 45,
+      "Type": 18,
+      "Select": 29,
+      "Filter": 25,
+      "View": 40,
+      "Window": 45,
+      "\u2026": 1
+    },
+    "with-document": {
+      "File": 38,
+      "Edit": 50,
+      "Image": 22,
+      "Layer": 45,
+      "Type": 17,
+      "Select": 27,
+      "Filter": 25,
+      "View": 36,
+      "Window": 26,
+      "\u2026": 1
+    },
+    "normal_exit": true
+  },
+  "normal_startup": {
+    "menus": [
+      "File",
+      "Window",
+      "Edit",
+      "Window",
+      "File"
+    ],
+    "automation_port_requested": false,
+    "normal_exit": true,
+    "native_file_picker_opened_sample": true,
+    "portrait_panel_opened_from_menu": true
+  },
+  "extra_editing_checks": {
+    "missing_selection_rejected": true,
+    "oversized_selection_rejected": true,
+    "native_repair": true,
+    "undo_exact": true,
+    "redo_exact": true,
+    "psd_reopen_pixels_exact": true,
+    "psd_reopen_repair_layer": true,
+    "source_file_intact": true
+  },
+  "inference_edge_cases": {
+    "image_dimensions": [
+      [
+        512,
+        512
+      ],
+      [
+        271,
+        113
+      ],
+      [
+        512,
+        327
+      ],
+      [
+        24,
+        17
+      ]
+    ],
+    "all_returned_expected_patch_size": true
+  },
+  "local_model_end_to_end": {
+    "source": "portrait-desktop.json",
+    "changed_pixels": 80,
+    "changed_outside_selection": 0,
+    "undo_exact": true
+  },
+  "rust_tests": {
+    "menu_and_panel": {
+      "passed": 77,
+      "failed": 0,
+      "ignored": 1
+    },
+    "retouch_engine": {
+      "passed": 266,
+      "failed": 0,
+      "ignored": 1
+    },
+    "default_skips": [
+      "Opt-in signed-in Codex unit test (packaged application tested separately)",
+      "5,000-pixel clone-stamp allocation test"
+    ]
+  },
+  "scope": "Checked menu opening and dismissal, the single-blemish workflow, protections for selections, and an editable PSD round trip on a public sample."
+}

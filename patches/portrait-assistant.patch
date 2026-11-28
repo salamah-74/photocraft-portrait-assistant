@@ -1,0 +1,1368 @@
+diff --git a/crates/engine/src/cmd/retouch_cmds.rs b/crates/engine/src/cmd/retouch_cmds.rs
+index 95cbe7c..a637cf3 100644
+--- a/crates/engine/src/cmd/retouch_cmds.rs
++++ b/crates/engine/src/cmd/retouch_cmds.rs
+@@ -34,6 +34,7 @@ pub use pattern_stamp::{
+     INDEXED_REFUSAL as PATTERN_STAMP_INDEXED_REFUSAL, live_impressionist as live_pattern_impressionist, press_refusal as pattern_stamp_press_refusal,
+ };
+ mod periodic;
++pub mod portrait;
+ mod remove;
+ pub use content_aware_move::{ContentAwarePreview, preview as content_aware_move_preview};
+ pub use patch::preview as patch_preview;
+@@ -289,6 +290,26 @@ pub fn specs() -> Vec<CommandSpec> {
+             run: healing_brush,
+             journal: true,
+         },
++        CommandSpec {
++            id: portrait::COMMAND,
++            label: "Heal Selected Blemish",
++            menu: &[],
++            shortcut: None,
++            params: "{}",
++            enabled: super::enabled::has_doc,
++            run: portrait::run,
++            journal: true,
++        },
++        CommandSpec {
++            id: portrait::PATCH_COMMAND,
++            label: "Apply Local Blemish Patch",
++            menu: &[],
++            shortcut: None,
++            params: "{document,revision,bounds,rgb}",
++            enabled: super::enabled::has_doc,
++            run: portrait::apply_local_patch,
++            journal: true,
++        },
+         CommandSpec {
+             id: "paint.spotHealing",
+             label: "Spot Healing Brush",
+diff --git a/crates/engine/src/cmd/retouch_cmds/heal.rs b/crates/engine/src/cmd/retouch_cmds/heal.rs
+index 9388258..655205a 100644
+--- a/crates/engine/src/cmd/retouch_cmds/heal.rs
++++ b/crates/engine/src/cmd/retouch_cmds/heal.rs
+@@ -235,7 +235,7 @@ pub(super) fn proximity_source_patch(img: &[f32], w: usize, h: usize, ch: usize,
+ }
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+-enum SpotType {
++pub(super) enum SpotType {
+     ContentAware,
+     CreateTexture,
+     ProximityMatch,
+@@ -247,7 +247,15 @@ enum SpotType {
+ /// Photoshop 25.4 (measured): a dab changes exactly the brush's footprint, and Content-Aware takes
+ /// its texture from around it, as Edit › Fill does from its window
+ /// ([`crate::fill_cmds::sampling_window`] of the stroke's bounds), which is what this samples.
+-fn spot_heal_surface(surf: &mut Surface, pre: &Document, stroke: &Stroke, kind: SpotType, all: bool, sel: Option<&Surface>, lock: bool) -> Result<Rect> {
++pub(super) fn spot_heal_surface(
++    surf: &mut Surface,
++    pre: &Document,
++    stroke: &Stroke,
++    kind: SpotType,
++    all: bool,
++    sel: Option<&Surface>,
++    lock: bool,
++) -> Result<Rect> {
+     let (bounds, cov) = coverage("paint.spotHealing", stroke)?;
+     let size = stroke.brush.size;
+     let region_rect = crate::fill_cmds::sampling_window(bounds, pre.bounds());
+diff --git a/crates/engine/src/cmd/retouch_cmds/portrait.rs b/crates/engine/src/cmd/retouch_cmds/portrait.rs
+new file mode 100644
+index 0000000..3324936
+--- /dev/null
++++ b/crates/engine/src/cmd/retouch_cmds/portrait.rs
+@@ -0,0 +1,97 @@
++//! A single local repair on a new, full-depth layer. The existing selection is the hard limit.
++use super::heal::{SpotType, spot_heal_surface};
++use super::{BrushSettings, Document, EngineError, Rect, Result, Session, Stroke, Value, bad, json};
++use photocraft_doc::Layer;
++use photocraft_paint::StrokePoint;
++
++pub const COMMAND: &str = "portrait.healSelection";
++pub const PATCH_COMMAND: &str = "portrait.applyLocalPatch";
++const MAX_DIAMETER: u32 = 96;
++
++/// Bound the synthesis work and prevent an accidental full-face repair.
++pub fn target(doc: &Document) -> Result<Rect> {
++    let select = doc.selection.as_ref().ok_or_else(|| bad(COMMAND, "Mark one small blemish with a marquee or lasso."))?;
++    let r = if select.default_pixel().first().copied().unwrap_or(0.0) > 0.0 { doc.bounds() } else { select.content_bounds().intersect(&doc.bounds()) };
++    if r.is_empty() || r.width().max(r.height()) > MAX_DIAMETER {
++        return Err(bad(COMMAND, "Select one blemish within a 96 by 96 pixel area."));
++    }
++    Ok(r)
++}
++
++/// Used by the preview and the command. Read merged pixels, write only to the patch.
++pub fn repair(doc: &Document) -> Result<(Layer, Rect)> {
++    let r = target(doc)?;
++    let x = f64::from(r.x0) + f64::from(r.width()) * 0.5;
++    let y = f64::from(r.y0) + f64::from(r.height()) * 0.5;
++    let brush = BrushSettings { size: r.width().max(r.height()) as f32, hardness: 0.9, ..Default::default() };
++    let stroke = Stroke { brush, points: vec![StrokePoint::new(x, y, 1.0)] };
++    let mut layer = Layer::raster("Blemish repair", doc.pixel_format());
++    let surface = layer.surface_mut().ok_or_else(|| EngineError::Other("Cannot create repair layer".into()))?;
++    spot_heal_surface(surface, doc, &stroke, SpotType::ProximityMatch, true, doc.selection.as_ref(), false)?;
++    if surface.content_bounds().is_empty() {
++        return Err(bad(COMMAND, "The selection contains no visible pixels to repair."));
++    }
++    Ok((layer, r))
++}
++
++pub(super) fn run(s: &mut Session, p: &Value) -> Result<Value> {
++    if !p.as_object().is_some_and(|obj| obj.is_empty()) {
++        return Err(bad(COMMAND, "This command uses the current selection and takes no parameters."));
++    }
++    s.edit("Blemish repair", |doc, active| {
++        let (layer, rect) = repair(doc)?;
++        let id = layer.id;
++        // We sampled the full composite, so the patch belongs above every sampled layer.
++        doc.layers.push(layer);
++        *active = Some(id);
++        Ok(json!({"layer":id.0,"bounds":[rect.x0,rect.y0,rect.x1,rect.y1]}))
++    })
++}
++
++/// Reapply the editor's feathered selection at full document coordinates. The inference service
++/// supplies only RGB values for the selection's small bounding box, never the whole layer.
++pub fn local_patch(doc: &Document, rgb: &[u8]) -> Result<Layer> {
++    let r = target(doc)?;
++    if doc.mode != photocraft_color::ColorMode::Rgb || doc.depth != photocraft_color::SampleType::U8 {
++        return Err(bad(PATCH_COMMAND, "Neural patches currently require an 8-bit RGB document."));
++    }
++    if rgb.len() != (r.width() * r.height() * 3) as usize {
++        return Err(bad(PATCH_COMMAND, "Patch dimensions differ from the selection."));
++    }
++    let mask = doc.selection.as_ref().ok_or_else(|| bad(PATCH_COMMAND, "No selection."))?;
++    let mut layer = Layer::raster("Blemish repair", doc.pixel_format());
++    let surf = layer.surface_mut().ok_or_else(|| bad(PATCH_COMMAND, "Cannot create repair layer."))?;
++    let mut coverage = [0.0; 8];
++    let composite = photocraft_compose::render(doc, r);
++    for ((x, y), px) in (r.y0..r.y1).flat_map(|y| (r.x0..r.x1).map(move |x| (x, y))).zip(rgb.as_chunks::<3>().0) {
++        mask.read_pixel(x, y, &mut coverage);
++        if coverage[0] > 0.0 {
++            if composite.get(x, y)[3] < 0.9999 {
++                return Err(bad(PATCH_COMMAND, "Use nearby texture on a translucent region."));
++            }
++            surf.write_pixel(x, y, &[f32::from(px[0]) / 255.0, f32::from(px[1]) / 255.0, f32::from(px[2]) / 255.0, coverage[0].clamp(0.0, 1.0)]);
++        }
++    }
++    Ok(layer)
++}
++
++pub(super) fn apply_local_patch(s: &mut Session, p: &Value) -> Result<Value> {
++    use base64::Engine as _;
++    let st = s.active().ok_or(EngineError::NoDocument)?;
++    let r = target(&st.doc)?;
++    if p["document"] != json!(st.doc.id.0) || p["revision"] != json!(st.revision) || p["bounds"] != json!([r.x0, r.y0, r.x1, r.y1]) {
++        return Err(bad(PATCH_COMMAND, "The target changed. Generate a fresh preview."));
++    }
++    let encoded = p["rgb"].as_str().ok_or_else(|| bad(PATCH_COMMAND, "Missing patch data."))?;
++    if encoded.len() > (MAX_DIAMETER * MAX_DIAMETER * 4) as usize {
++        return Err(bad(PATCH_COMMAND, "Patch exceeds the single-blemish limit."));
++    }
++    let bytes = base64::engine::general_purpose::STANDARD.decode(encoded).map_err(|_| bad(PATCH_COMMAND, "Invalid patch encoding."))?;
++    let layer = local_patch(&st.doc, &bytes)?;
++    s.edit("Blemish repair", move |doc, active| {
++        let id = layer.id;
++        doc.layers.push(layer);
++        *active = Some(id);
++        Ok(json!({"layer":id.0}))
++    })
++}
+diff --git a/crates/engine/src/cmd/retouch_cmds/tests.rs b/crates/engine/src/cmd/retouch_cmds/tests.rs
+index 49eaaaa..f22a793 100644
+--- a/crates/engine/src/cmd/retouch_cmds/tests.rs
++++ b/crates/engine/src/cmd/retouch_cmds/tests.rs
+@@ -3429,3 +3429,84 @@ fn stroke_brush_takes_the_smoothing_param() {
+     assert_eq!(stroke_brush(&base, &json!({"smoothing": 1e9})).smoothing.amount, 1.0);
+     assert_eq!(stroke_brush(&base, &json!({"smoothing": -5})).smoothing.amount, 0.0);
+ }
++
++#[test]
++fn portrait_heals_one_marked_spot_on_a_new_layer_and_undo_restores_the_source() {
++    for depth in DEPTHS {
++        let mut s = session(100, 48, depth, "rgb");
++        paint_layer(&mut s, |x, y| if (x - 50).pow(2) + (y - 24).pow(2) <= 9 { [0.85, 0.12, 0.16, 1.0] } else { texture(x, y) });
++        s.execute("select.rect", json!({"x":44,"y":18,"width":12,"height":12,"ellipse":true})).unwrap();
++        let original = s.active().unwrap().doc.clone();
++        let original_layer = s.active().unwrap().active_layer.unwrap();
++        let before = photocraft_compose::render(&original, original.bounds()).to_rgba8();
++        s.execute(portrait::COMMAND, json!({})).unwrap();
++        let patch = s.active().unwrap().active_layer.unwrap();
++        assert_ne!(patch, original_layer);
++        let state = s.active().unwrap();
++        assert_eq!(state.doc.layers.len(), original.layers.len() + 1);
++        assert_eq!(
++            state.doc.layer(original_layer).unwrap().surface().unwrap().rgba(50, 24),
++            original.layer(original_layer).unwrap().surface().unwrap().rgba(50, 24)
++        );
++        let center = rgba(&s, 50, 24);
++        assert!(center[3] > 0.95 && (center[0] - texture(50, 24)[0]).abs() < 0.12, "{depth}: {center:?}");
++        let after = photocraft_compose::render(&state.doc, state.doc.bounds()).to_rgba8();
++        for (i, (old, new)) in before.pixels.as_chunks::<4>().0.iter().zip(after.pixels.as_chunks::<4>().0).enumerate() {
++            let (x, y) = ((i % 100) as i32, (i / 100) as i32);
++            if original.selection.as_ref().unwrap().rgba(x, y)[0] == 0.0 {
++                assert_eq!(old, new, "changed an unselected pixel at {x},{y}");
++            }
++        }
++        s.execute("edit.undo", json!({})).unwrap();
++        let restored = s.active().unwrap();
++        assert_eq!(restored.active_layer, Some(original_layer));
++        assert_eq!(restored.doc.layers.len(), original.layers.len());
++        assert_eq!(before.pixels, photocraft_compose::render(&restored.doc, restored.doc.bounds()).to_rgba8().pixels);
++        s.execute("edit.redo", json!({})).unwrap();
++        assert_eq!(after.pixels, photocraft_compose::render(&s.active().unwrap().doc, original.bounds()).to_rgba8().pixels);
++    }
++}
++
++#[test]
++fn portrait_refuses_unbounded_or_missing_targets_without_a_partial_layer() {
++    let mut s = session(160, 120, 8, "rgb");
++    let layers = s.active().unwrap().doc.layers.len();
++    assert!(s.execute(portrait::COMMAND, json!({})).is_err());
++    s.execute("select.rect", json!({"x":0,"y":0,"width":160,"height":120})).unwrap();
++    assert!(s.execute(portrait::COMMAND, json!({})).is_err());
++    assert!(s.execute(portrait::COMMAND, json!({"path":"unrelated.png"})).is_err());
++    assert_eq!(s.active().unwrap().doc.layers.len(), layers);
++}
++
++#[test]
++fn portrait_neural_patch_checks_revision_and_encoding_and_obeys_the_mask() {
++    use base64::Engine as _;
++    let mut s = session(64, 64, 8, "rgb");
++    paint_layer(&mut s, texture);
++    s.execute("select.rect", json!({"x":16,"y":16,"width":12,"height":12,"ellipse":true})).unwrap();
++    let state = s.active().unwrap();
++    let doc = state.doc.clone();
++    let rect = portrait::target(&doc).unwrap();
++    let mut params = json!({"document":doc.id.0,"revision":state.revision,"bounds":[rect.x0,rect.y0,rect.x1,rect.y1],
++        "rgb":base64::engine::general_purpose::STANDARD.encode(vec![210; (rect.width()*rect.height()*3) as usize])});
++    let original = photocraft_compose::render(&doc, doc.bounds()).to_rgba8();
++    let correct = params.clone();
++    params["revision"] = json!(state.revision + 1);
++    assert!(s.execute(portrait::PATCH_COMMAND, params.clone()).is_err());
++    params = correct.clone();
++    params["rgb"] = json!("?");
++    assert!(s.execute(portrait::PATCH_COMMAND, params).is_err());
++    assert_eq!(s.active().unwrap().doc.layers.len(), doc.layers.len());
++    s.execute(portrait::PATCH_COMMAND, correct).unwrap();
++    let edited = photocraft_compose::render(&s.active().unwrap().doc, doc.bounds()).to_rgba8();
++    assert_ne!(original.pixels, edited.pixels);
++    for (i, (before, after)) in original.pixels.as_chunks::<4>().0.iter().zip(edited.pixels.as_chunks::<4>().0).enumerate() {
++        let mut coverage = [0.0; 8];
++        doc.selection.as_ref().unwrap().read_pixel((i % 64) as i32, (i / 64) as i32, &mut coverage);
++        if coverage[0] == 0.0 {
++            assert_eq!(before, after);
++        }
++    }
++    s.execute("edit.undo", json!({})).unwrap();
++    assert_eq!(original.pixels, photocraft_compose::render(&s.active().unwrap().doc, doc.bounds()).to_rgba8().pixels);
++}
+diff --git a/crates/engine/src/shell_commands.rs b/crates/engine/src/shell_commands.rs
+index 278a529..aaed927 100644
+--- a/crates/engine/src/shell_commands.rs
++++ b/crates/engine/src/shell_commands.rs
+@@ -65,6 +65,8 @@ pub const SHELL_COMMANDS: &[(&str, &str, &[&str], Option<&str>)] = &[
+     ("window.newWindowForDocument", "New Window", &["Window", "Arrange"], None),
+     ("window.toggle.layers", "Layers", &["Window"], Some("F7")),
+     ("window.toggle.history", "History", &["Window"], None),
++    #[cfg(not(target_arch = "wasm32"))]
++    ("window.panel.portraitAssistant", "Portrait Assistant", &["Window"], None),
+     ("window.toggle.properties", "Properties", &["Window"], None),
+     ("window.toggle.color", "Color", &["Window"], Some("F6")),
+     ("window.toggle.brushSettings", "Brush Settings", &["Window"], Some("F5")),
+diff --git a/crates/ui-egui/src/accessible_controls.rs b/crates/ui-egui/src/accessible_controls.rs
+new file mode 100644
+index 0000000..3472d38
+--- /dev/null
++++ b/crates/ui-egui/src/accessible_controls.rs
+@@ -0,0 +1,82 @@
++//! Keep Windows UI Automation's ControllerFor property valid as menus open and close.
++
++use std::collections::{HashMap, HashSet};
++
++use egui::accesskit::{NodeId, TreeUpdate};
++
++pub(super) struct PopupRelations;
++
++impl egui::Plugin for PopupRelations {
++    fn debug_name(&self) -> &'static str {
++        "PopupRelations"
++    }
++
++    fn output_hook(&mut self, _ctx: &egui::Context, output: &mut egui::FullOutput) {
++        if let Some(update) = &mut output.platform_output.accesskit_update {
++            retain_live_controls(update);
++        }
++    }
++}
++
++// egui emits the complete tree of this viewport on each accessibility pass. A menu
++// trigger can report its popup before that popup has a node in the tree. Windows
++// resolves every controls ID when it compares two frames, including on mouse clicks.
++fn retain_live_controls(update: &mut TreeUpdate) {
++    let Some(tree) = &update.tree else { return };
++    if !update.nodes.iter().any(|(_, node)| !node.controls().is_empty()) {
++        return;
++    }
++    let by_id: HashMap<_, _> = update.nodes.iter().map(|(id, node)| (*id, node)).collect();
++    let mut live = HashSet::new();
++    let mut pending = vec![tree.root];
++    while let Some(id) = pending.pop() {
++        if let Some(node) = by_id.get(&id)
++            && live.insert(id)
++        {
++            pending.extend_from_slice(node.children());
++        }
++    }
++    for (_, node) in &mut update.nodes {
++        let controls = node.controls();
++        if controls.iter().any(|id| !live.contains(id)) {
++            let retained: Vec<NodeId> = controls.iter().copied().filter(|id| live.contains(id)).collect();
++            node.set_controls(retained);
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use egui::accesskit::{Node, Role, TreeId, TreeInfo};
++
++    #[test]
++    fn menu_reports_only_reachable_controls_across_frames() {
++        let [root, trigger, popup, list, missing] = [1, 2, 3, 4, 5].map(NodeId);
++        let mut window = Node::new(Role::Window);
++        window.set_children([trigger, list]);
++        let mut menu = Node::new(Role::MenuItem);
++        menu.set_controls([popup, missing, list]);
++        let mut update = TreeUpdate {
++            nodes: vec![(root, window), (trigger, menu), (list, Node::new(Role::ListBox)), (popup, Node::new(Role::Menu))],
++            tree: Some(TreeInfo::new(root)),
++            tree_id: TreeId::ROOT,
++            focus: trigger,
++        };
++        // The popup exists locally but is still detached. The list control is live.
++        retain_live_controls(&mut update);
++        assert_eq!(update.nodes[1].1.controls(), &[list]);
++        // Once attached, both live relations survive in their original order.
++        update.nodes[0].1.push_child(popup);
++        update.nodes[1].1.set_controls([popup, missing, list]);
++        retain_live_controls(&mut update);
++        assert_eq!(update.nodes[1].1.controls(), &[popup, list]);
++        // A closing menu can briefly point at a popup already gone.
++        update.nodes.pop();
++        update.nodes[0].1.set_children([trigger, list]);
++        update.nodes[1].1.set_controls([popup]);
++        retain_live_controls(&mut update);
++        assert!(update.nodes[1].1.controls().is_empty());
++        assert_eq!(update.focus, trigger);
++    }
++}
+diff --git a/crates/ui-egui/src/app.rs b/crates/ui-egui/src/app.rs
+index f65417f..7a41069 100644
+--- a/crates/ui-egui/src/app.rs
++++ b/crates/ui-egui/src/app.rs
+@@ -47,6 +47,8 @@ impl PhotocraftApp {
+         let framework = framework::Framework::new(services.files.clone());
+         let pen_feed = stylus::StylusFeed::of(&ctx);
+         let mut app = Self {
++            #[cfg(not(target_arch = "wasm32"))]
++            portrait_assistant: Default::default(),
+             session,
+             ui: UiState::default(),
+             services,
+diff --git a/crates/ui-egui/src/app/frame.rs b/crates/ui-egui/src/app/frame.rs
+index e5e86d9..ff01b89 100644
+--- a/crates/ui-egui/src/app/frame.rs
++++ b/crates/ui-egui/src/app/frame.rs
+@@ -53,6 +53,8 @@ impl PhotocraftApp {
+ 
+     /// Shared logic body. A wrapping host owns the final reset tail after its own work.
+     pub fn logic_frame(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
++        #[cfg(not(target_arch = "wasm32"))]
++        crate::portrait_assistant::poll(self, ctx);
+         self.cap_frame_rate();
+         // Shortcuts run in this phase: a pass whose input carries an injected step acts for the
+         // automation client here too.
+diff --git a/crates/ui-egui/src/app/prefs.rs b/crates/ui-egui/src/app/prefs.rs
+index 264e3af..a6e3b30 100644
+--- a/crates/ui-egui/src/app/prefs.rs
++++ b/crates/ui-egui/src/app/prefs.rs
+@@ -83,6 +83,10 @@ impl PhotocraftApp {
+     fn setup(ctx: &egui::Context, theme: theme::AppTheme, frame: Option<craft::window::policy::Decision>) {
+         crate::icons::register();
+         theme::install_runtime(ctx, frame);
++        #[cfg(target_os = "windows")]
++        if ctx.plugin_opt::<crate::accessible_controls::PopupRelations>().is_none() {
++            ctx.add_plugin(crate::accessible_controls::PopupRelations);
++        }
+         egui_extras::install_image_loaders(ctx);
+         theme::apply(ctx, &theme);
+         // egui's own ⌘+ / ⌘- / ⌘0 scale the whole interface; PhotoCraft zooms the canvas instead
+diff --git a/crates/ui-egui/src/lib.rs b/crates/ui-egui/src/lib.rs
+index ab76978..c672e66 100644
+--- a/crates/ui-egui/src/lib.rs
++++ b/crates/ui-egui/src/lib.rs
+@@ -24,6 +24,8 @@ macro_rules! tl {
+         $crate::i18n::t($s)
+     };
+ }
++#[cfg(target_os = "windows")]
++mod accessible_controls;
+ mod brush_mode_menu;
+ pub mod canvas;
+ #[cfg(not(target_arch = "wasm32"))]
+@@ -53,6 +55,8 @@ pub mod monitor_status;
+ pub mod notices;
+ pub mod os_window;
+ pub mod panels;
++#[cfg(not(target_arch = "wasm32"))]
++mod portrait_assistant;
+ pub mod preset_files_ui;
+ pub mod proxy;
+ pub mod render_path;
+@@ -303,6 +307,8 @@ pub use tools::vector_ui;
+ type InfoSampleKey = (i32, i32, u64, u32, u32);
+ 
+ pub struct PhotocraftApp {
++    #[cfg(not(target_arch = "wasm32"))]
++    pub(crate) portrait_assistant: portrait_assistant::Assistant,
+     pub session: Session,
+     pub ui: UiState,
+     pub services: Services,
+diff --git a/crates/ui-egui/src/menus/items.rs b/crates/ui-egui/src/menus/items.rs
+index 6ed2a67..a5549fe 100644
+--- a/crates/ui-egui/src/menus/items.rs
++++ b/crates/ui-egui/src/menus/items.rs
+@@ -37,6 +37,7 @@ pub fn is_live(id: &str) -> bool {
+ /// The command takes that item's submenu path, so it joins the catalogue's submenu rather than
+ /// opening a second one spelled from its own id (Filter › Other).
+ const PLACE_AFTER: &[(&str, &str)] = &[
++    ("window.panel.portraitAssistant", "window.panel.properties"),
+     ("file.newFromClipboard", "file.new"),
+     ("filter.render.relight", "filter.render.lightingEffects"),
+     ("view.rotateLeft", "view.flipHorizontal"),
+diff --git a/crates/ui-egui/src/menus/view_cmds/dispatch.rs b/crates/ui-egui/src/menus/view_cmds/dispatch.rs
+index 441d687..57c5f50 100644
+--- a/crates/ui-egui/src/menus/view_cmds/dispatch.rs
++++ b/crates/ui-egui/src/menus/view_cmds/dispatch.rs
+@@ -8,12 +8,14 @@ use super::screen_mode_names;
+ use super::{LANGUAGE, PIXEL_ASPECTS, PhotocraftApp, SCREEN_MODES, Show, SnapTo, Value, json};
+ 
+ /// The ids `panel_docking::command` runs for Window › panels and the Type menu's Character and Paragraph.
+-const PANEL_IDS: [&str; 17] = [
++const PANEL_IDS: &[&str] = &[
+     "window.panel.layerComps",
+     "window.panel.layers",
+     "window.panel.history",
+     "window.panel.navigator",
+     "window.panel.properties",
++    #[cfg(not(target_arch = "wasm32"))]
++    "window.panel.portraitAssistant",
+     "window.panel.color",
+     "window.panel.actions",
+     "window.panel.channels",
+diff --git a/crates/ui-egui/src/panels/panel_docking.rs b/crates/ui-egui/src/panels/panel_docking.rs
+index a0fc682..b35ea03 100644
+--- a/crates/ui-egui/src/panels/panel_docking.rs
++++ b/crates/ui-egui/src/panels/panel_docking.rs
+@@ -154,6 +154,9 @@ fn spec(app: &PhotocraftApp, panel: &str) -> PanelSpec {
+     let Some(entry) = registry::entry(panel) else { return PanelSpec::new(panel.to_owned()) };
+     let mut spec =
+         PanelSpec::new((entry.label)()).icon(IconSpec::svg(IconId::new(entry.icon))).limits(SizeLimits::at_least(egui::vec2(entry.min[0], entry.min[1])));
++    if panel == "portraitAssistant" {
++        spec = spec.allow_native(false);
++    }
+     if let Some(heights) = entry.heights {
+         spec = spec.heights(heights);
+     }
+@@ -189,7 +192,7 @@ impl DockPanels<String> for Panels<'_> {
+     fn content(&self, panel: &String) -> Option<u64> {
+         match panel.as_str() {
+             // The canvas shows state that changes without a command: the view, redraw progress, animation and job overlays.
+-            CANVAS => None,
++            CANVAS | "portraitAssistant" => None,
+             TOOLBAR => Some(super::region_versions::toolbar(self.app)),
+             _ => Some(super::region_versions::panel(self.app, panel)),
+         }
+diff --git a/crates/ui-egui/src/panels/registry.rs b/crates/ui-egui/src/panels/registry.rs
+index 8e8cf1c..ba6b841 100644
+--- a/crates/ui-egui/src/panels/registry.rs
++++ b/crates/ui-egui/src/panels/registry.rs
+@@ -223,6 +223,8 @@ pub(crate) static PANELS: &[PanelEntry] = &[
+     floating("gradientEditor", || tl!("Gradient Editor").to_string(), "blend", [520.0, 440.0], |app, ui| scrolled(app, ui, crate::gradient_ui::editor::show)),
+     floating("measurementLog", || tl!("Measurement Log").to_string(), "ruler", [620.0, 320.0], crate::tools::analysis::log_panel::body),
+     floating("notes", || tl!("Notes").to_string(), "square_plus", [260.0, 300.0], |app, ui| scrolled(app, ui, crate::tools::analysis::notes_panel::body)),
++    #[cfg(not(target_arch = "wasm32"))]
++    floating("portraitAssistant", || tl!("Portrait Assistant").to_string(), "adjustments", [420.0, 660.0], crate::portrait_assistant::panel),
+ ];
+ 
+ /// The Color panel menu's states, from the panel's own state.
+@@ -302,6 +304,7 @@ const REFERENCE_WIDTH: f32 = 1440.0;
+ /// the others at (400, 140).
+ fn float_rect(id: &str, size: [f32; 2]) -> Rect {
+     let min = match id {
++        "portraitAssistant" => pos2(REFERENCE_WIDTH - 40.0 - size[0], 110.0),
+         "measurementLog" => pos2(REFERENCE_WIDTH - 300.0 - size[0], 470.0),
+         "notes" => pos2(REFERENCE_WIDTH - 40.0 - size[0], 300.0),
+         _ => pos2(400.0, 140.0),
+diff --git a/crates/ui-egui/src/portrait_assistant.rs b/crates/ui-egui/src/portrait_assistant.rs
+new file mode 100644
+index 0000000..a05aee5
+--- /dev/null
++++ b/crates/ui-egui/src/portrait_assistant.rs
+@@ -0,0 +1,353 @@
++//! The native Portrait Assistant panel. Only the user's message and selection availability leave the editor.
++mod neural;
++mod transport;
++
++use crate::PhotocraftApp;
++use base64::Engine as _;
++use craft::ui::buttons::Button;
++use craft::ui::contract::{Props as _, Show as _};
++use egui::TextureHandle;
++use photocraft_doc::Document;
++use photocraft_engine::retouch_cmds::portrait;
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
++use std::sync::{Arc, Weak};
++use transport::{Client, Event};
++
++const EXAMPLE: &str = "Remove the small blemish I selected. Keep the surrounding skin texture natural.";
++
++struct Preview {
++    before: TextureHandle,
++    after: TextureHandle,
++    command: &'static str,
++    params: serde_json::Value,
++}
++
++struct PreviewJob {
++    images: Receiver<Result<Preview, String>>,
++    report: Sender<Result<(), String>>,
++    cancel: Arc<AtomicBool>,
++}
++
++impl Drop for PreviewJob {
++    fn drop(&mut self) {
++        self.cancel.store(true, Ordering::Release);
++    }
++}
++
++#[derive(Default)]
++pub(crate) struct Assistant {
++    client: Option<Client>,
++    draft: String,
++    history: Vec<(String, String)>,
++    active_reply: String,
++    model: String,
++    status: String,
++    busy: bool,
++    source: Option<Weak<Document>>,
++    preview: Option<Preview>,
++    rendering: Option<PreviewJob>,
++    prefer_native: bool,
++}
++
++impl Assistant {
++    fn remembers(&self, doc: &Arc<Document>) -> bool {
++        self.source.as_ref().is_some_and(|weak| weak.ptr_eq(&Arc::downgrade(doc)))
++    }
++
++    fn message(&mut self, who: &str, message: String) {
++        if self.history.len() >= 64 {
++            self.history.remove(0);
++        }
++        self.history.push((who.to_owned(), message));
++    }
++
++    fn begin(&mut self, ctx: &egui::Context, doc: Option<&Arc<Document>>) -> Result<(), String> {
++        let prompt = self.draft.trim().to_owned();
++        if self.busy || prompt.is_empty() {
++            return Err("Enter an editing instruction.".into());
++        }
++        if self.preview.is_some() {
++            return Err("Apply or discard the open preview first.".into());
++        }
++        if prompt.len() > 8192 {
++            return Err("Keep the instruction under 8 KiB.".into());
++        }
++        let selected = doc.is_some_and(|d| portrait::target(d).is_ok());
++        if self.client.is_none() {
++            let ctx = ctx.clone();
++            self.client = Some(Client::start(move || ctx.request_repaint())?);
++        }
++        self.client.as_ref().ok_or("Codex connection unavailable")?.send(prompt.clone(), selected)?;
++        self.source = doc.map(Arc::downgrade);
++        self.message("You", prompt);
++        self.draft.clear();
++        self.active_reply.clear();
++        self.busy = true;
++        self.status = "Waiting for Codex…".into();
++        Ok(())
++    }
++
++    fn stop(&mut self) {
++        self.client.take();
++        self.busy = false;
++        self.source = None;
++        self.preview = None;
++        self.rendering = None;
++        self.model.clear();
++        self.active_reply.clear();
++        self.status = "Stopped. Send to start a new Codex session.".into();
++    }
++}
++
++fn preview(
++    ctx: &egui::Context,
++    doc: &Document,
++    revision: u64,
++    display: Option<&photocraft_engine::display_color::CanvasDisplay>,
++    model: bool,
++    cancel: &AtomicBool,
++) -> Result<Preview, String> {
++    let mark = portrait::target(doc).map_err(|e| e.to_string())?;
++    let (layer, command, params) = if model {
++        let rgb = neural::infer(doc, mark, cancel)?;
++        let layer = portrait::local_patch(doc, &rgb).map_err(|e| e.to_string())?;
++        (
++            layer,
++            portrait::PATCH_COMMAND,
++            serde_json::json!({"document":doc.id.0,"revision":revision,
++            "bounds":[mark.x0,mark.y0,mark.x1,mark.y1],"rgb":base64::engine::general_purpose::STANDARD.encode(rgb)}),
++        )
++    } else {
++        (portrait::repair(doc).map_err(|e| e.to_string())?.0, portrait::COMMAND, serde_json::json!({}))
++    };
++    let side = mark.width().max(mark.height()).max(16);
++    let crop = mark.inflate(side as i32).intersect(&doc.bounds());
++    let texture = |name, doc: &Document| {
++        let img = crate::canvas::display_image(display, &photocraft_compose::render(doc, crop));
++        ctx.load_texture(name, img, egui::TextureOptions::NEAREST)
++    };
++    let before = texture("Portrait before", doc);
++    let mut changed = doc.clone();
++    changed.layers.push(layer);
++    Ok(Preview { before, after: texture("Portrait after", &changed), command, params })
++}
++
++/// Poll from the app's logic phase, including when the panel is docked behind another tab.
++pub(crate) fn poll(app: &mut PhotocraftApp, ctx: &egui::Context) {
++    let state = &mut app.portrait_assistant;
++    if let Some(job) = state.rendering.as_ref() {
++        let result = match job.images.try_recv() {
++            Ok(result) if app.session.active().is_some_and(|st| state.remembers(&st.doc)) => Some(result),
++            Ok(_) => Some(Err("Document or selection changed. Request a fresh preview.".into())),
++            Err(TryRecvError::Disconnected) => Some(Err("The local preview worker stopped.".into())),
++            Err(TryRecvError::Empty) => None,
++        };
++        if let Some(result) = result {
++            let reply = match result {
++                Ok(images) => {
++                    state.preview = Some(images);
++                    state.status = "Preview ready".into();
++                    Ok(())
++                }
++                Err(e) => {
++                    state.status = e.clone();
++                    Err(e)
++                }
++            };
++            let _ = job.report.send(reply);
++            state.rendering = None;
++        }
++    }
++    if state.preview.is_some() && !app.session.active().is_some_and(|st| state.remembers(&st.doc)) {
++        state.preview = None;
++        state.status = "Document or selection changed. Request a fresh preview.".into();
++    }
++    while let Some(event) = state.client.as_ref().and_then(|c| c.events.try_recv().ok()) {
++        match event {
++            Event::Model(model) => state.model = model,
++            Event::Delta(text) => state.active_reply.push_str(&text),
++            Event::Preview(tx) => {
++                let Some(st) = app.session.active().filter(|st| state.remembers(&st.doc)) else {
++                    state.status = "Document or selection changed. Request a fresh preview.".into();
++                    let _ = tx.send(Err(state.status.clone()));
++                    continue;
++                };
++                let doc = st.doc.clone();
++                let revision = st.revision;
++                let use_model = !state.prefer_native
++                    && neural::configured()
++                    && doc.depth == photocraft_color::SampleType::U8
++                    && doc.mode == photocraft_color::ColorMode::Rgb;
++                let display = app.session.color.canvas_display_for(&doc, app.session.color.main_display).ok();
++                let ctx = ctx.clone();
++                let (done, images) = mpsc::channel();
++                let cancel = Arc::new(AtomicBool::new(false));
++                let stop = cancel.clone();
++                match std::thread::Builder::new().name("portrait-preview".into()).spawn(move || {
++                    let _ = done.send(preview(&ctx, &doc, revision, display.as_deref(), use_model, &stop));
++                    ctx.request_repaint();
++                }) {
++                    Ok(_) => {
++                        state.rendering = Some(PreviewJob { images, report: tx, cancel });
++                        state.status = if use_model { "Running local MI-GAN…" } else { "Sampling nearby skin texture…" }.into();
++                    }
++                    Err(e) => {
++                        state.status = e.to_string();
++                        let _ = tx.send(Err(e.to_string()));
++                    }
++                }
++            }
++            Event::Done => {
++                state.busy = false;
++                let text = std::mem::take(&mut state.active_reply);
++                if !text.trim().is_empty() {
++                    state.message("Codex", text);
++                }
++                if state.status == "Waiting for Codex…" {
++                    state.status.clear();
++                }
++            }
++            Event::Failed(error) => {
++                state.stop();
++                state.status = error;
++            }
++        }
++    }
++}
++
++pub(crate) fn panel(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
++    let mut apply = false;
++    let state = &mut app.portrait_assistant;
++    egui::ScrollArea::vertical().id_salt("portrait-chat").show(ui, |ui| {
++        ui.strong(tl!("Portrait retouching"));
++        ui.small(tl!("Mark one blemish with a marquee or lasso. Codex receives your text. Photos and previews stay on this computer."));
++        if !state.model.is_empty() {
++            ui.small(format!("Model · {}", state.model));
++        }
++        if neural::configured() && state.preview.is_none() && !state.busy {
++            ui.checkbox(&mut state.prefer_native, "Use native nearby texture");
++        }
++        for (speaker, text) in &state.history {
++            ui.separator();
++            ui.strong(speaker);
++            ui.label(text);
++        }
++        if !state.active_reply.is_empty() {
++            ui.strong("Codex");
++            ui.label(&state.active_reply);
++        }
++        if let Some(p) = &state.preview {
++            ui.separator();
++            ui.small(if p.command == portrait::PATCH_COMMAND { "Local MI-GAN preview" } else { "Nearby texture preview" });
++            let width = ((ui.available_width() - ui.spacing().item_spacing.x) * 0.5).clamp(32.0, 220.0);
++            ui.horizontal(|ui| {
++                for (label, image) in [("Before", &p.before), ("After", &p.after)] {
++                    ui.vertical(|ui| {
++                        ui.label(label);
++                        let size = image.size_vec2();
++                        ui.image((image.id(), size * (width / size.x.max(1.0))));
++                    });
++                }
++            });
++            ui.horizontal(|ui| {
++                if Button::new(tl!("Apply repair")).show(ui).clicked() {
++                    apply = true;
++                }
++                if Button::new(tl!("Discard preview")).show(ui).clicked() {
++                    state.preview = None;
++                    state.status = "Preview discarded.".into();
++                }
++            });
++        }
++        ui.separator();
++        ui.add(egui::TextEdit::multiline(&mut state.draft).char_limit(8192).desired_width(f32::INFINITY).desired_rows(2).hint_text("Describe the retouch…"));
++        if state.history.is_empty() && state.draft.is_empty() && ui.link("Use blemish-removal example").clicked() {
++            state.draft = EXAMPLE.into();
++        }
++        ui.horizontal_wrapped(|ui| {
++            if Button::new(tl!("Send")).enabled(!state.busy && state.preview.is_none() && !state.draft.trim().is_empty()).show(ui).clicked()
++                && let Err(e) = state.begin(ui.ctx(), app.session.active().map(|st| &st.doc))
++            {
++                state.status = e;
++            }
++            if state.busy && Button::new(tl!("Stop")).show(ui).clicked() {
++                state.stop();
++            }
++            if (!state.history.is_empty() || state.client.is_some()) && Button::new(tl!("Clear chat")).show(ui).clicked() {
++                *state = Assistant::default();
++            }
++        });
++        if !state.status.is_empty() {
++            ui.label(&state.status);
++        }
++    });
++    if apply {
++        let current = app.session.active().is_some_and(|st| state.remembers(&st.doc));
++        let result = if let Some(preview) = state.preview.take().filter(|_| current) {
++            app.run(preview.command, preview.params).map(|_| ())
++        } else {
++            Err("Document or selection changed. Request a fresh preview.".into())
++        };
++        let state = &mut app.portrait_assistant;
++        state.preview = None;
++        state.status = result.map_or_else(|e| e, |()| "Added Blemish repair. Use layer opacity to adjust it or Undo to remove it.".into());
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use serde_json::json;
++    use std::time::{Duration, Instant};
++
++    #[test]
++    fn portrait_panel_opens_from_window_menu_without_a_document() {
++        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), Default::default());
++        let id = "window.panel.portraitAssistant";
++        assert!(crate::menus::is_enabled(&app, id));
++        let panel = crate::panel_docking::toggle_panel(id).unwrap();
++        assert!(!crate::panel_docking::is_shown(&app, panel));
++        assert!(crate::panel_docking::show_panel(&mut app, panel, Some(true)).unwrap());
++        assert!(crate::panel_docking::is_shown(&app, panel));
++    }
++
++    #[test]
++    fn switching_or_mutating_document_invalidates_the_bound_source() {
++        let mut session = photocraft_engine::Session::new();
++        session.execute("file.new", json!({"width":32,"height":32})).unwrap();
++        let first = session.active().unwrap().doc.clone();
++        let state = Assistant { source: Some(Arc::downgrade(&first)), ..Default::default() };
++        assert!(state.remembers(&first));
++        session.execute("select.rect", json!({"x":1,"y":1,"width":4,"height":4})).unwrap();
++        assert!(!state.remembers(&session.active().unwrap().doc));
++        session.execute("file.new", json!({"width":32,"height":32})).unwrap();
++        assert!(!state.remembers(&session.active().unwrap().doc));
++    }
++
++    #[test]
++    #[ignore = "Uses an installed and signed-in Codex CLI for one text-only turn"]
++    fn live_codex_proposes_a_real_local_preview_before_any_edit() {
++        let mut session = photocraft_engine::Session::new();
++        session.execute("file.new", json!({"width":48,"height":48,"background":"white"})).unwrap();
++        session.execute("paint.stroke", json!({"points":[[24,24]],"size":4,"hardness":100,"color":"#aa332f"})).unwrap();
++        session.execute("select.rect", json!({"x":20,"y":20,"width":8,"height":8,"ellipse":true})).unwrap();
++        let orig = session.active().unwrap().doc.clone();
++        let mut app = PhotocraftApp::new(session, Default::default());
++        let ctx = app.ctx().clone();
++        app.portrait_assistant.draft = EXAMPLE.to_owned();
++        app.portrait_assistant.begin(&ctx, Some(&orig)).unwrap();
++        let deadline = Instant::now() + Duration::from_secs(180);
++        while app.portrait_assistant.busy && Instant::now() < deadline {
++            poll(&mut app, &ctx);
++            std::thread::sleep(Duration::from_millis(25));
++        }
++        assert!(app.portrait_assistant.preview.is_some(), "{}", app.portrait_assistant.status);
++        assert!(Arc::ptr_eq(&orig, &app.session.active().unwrap().doc));
++        let preview = app.portrait_assistant.preview.take().unwrap();
++        app.run(preview.command, preview.params).unwrap();
++        assert_eq!(app.session.active().unwrap().doc.layers.len(), orig.layers.len() + 1);
++        app.run("edit.undo", json!({})).unwrap();
++        assert_eq!(app.session.active().unwrap().doc.layers.len(), orig.layers.len());
++    }
++}
+diff --git a/crates/ui-egui/src/portrait_assistant/migan_worker.py b/crates/ui-egui/src/portrait_assistant/migan_worker.py
+new file mode 100644
+index 0000000..ffa659f
+--- /dev/null
++++ b/crates/ui-egui/src/portrait_assistant/migan_worker.py
+@@ -0,0 +1,37 @@
++"""PhotoCraft's offline MI-GAN worker. RGB crop and mask arrive through standard input."""
++import hashlib
++from pathlib import Path
++import struct
++import sys
++
++import numpy as np
++import onnxruntime as ort
++
++
++def main():
++    model = Path(sys.argv[1])
++    if model.stat().st_size != 28_079_181 or hashlib.sha256(model.read_bytes()).hexdigest() != "6f1f3530a1a2324b19752018ce756088b07973cda8d7d890034ace5c8a48c40b":
++        raise ValueError("MI-GAN model file does not match the verified release")
++    w, h, x, y, mw, mh = struct.unpack("<6I", sys.stdin.buffer.read(24))
++    if not (0 < w <= 512 and 0 < h <= 512 and 0 < mw <= 96 and 0 < mh <= 96 and x + mw <= w and y + mh <= h):
++        raise ValueError("Invalid crop or mask bounds")
++    rgb = np.frombuffer(sys.stdin.buffer.read(3*w*h), dtype=np.uint8).reshape(h,w,3)
++    marked = np.frombuffer(sys.stdin.buffer.read(mw*mh), dtype=np.uint8).reshape(mh,mw)
++    if sys.stdin.buffer.read(1) or not marked.any():
++        raise ValueError("Invalid mask")
++    mask = np.full((h,w), 255, dtype=np.uint8)
++    mask[y:y+mh,x:x+mw] = np.where(marked,0,255)
++    options = ort.SessionOptions()
++    options.intra_op_num_threads = 2
++    options.inter_op_num_threads = 1
++    session = ort.InferenceSession(str(model),options,providers=["CPUExecutionProvider"])
++    image = np.ascontiguousarray(rgb.transpose(2,0,1)[None])
++    output = session.run(None, {"image":image,"mask":mask[None,None]})[0]
++    if output.shape != (1,3,h,w) or output.dtype != np.uint8:
++        raise ValueError("Unexpected inference output")
++    patch = output[0,:,y:y+mh,x:x+mw].transpose(1,2,0)
++    sys.stdout.buffer.write(patch.tobytes())
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/crates/ui-egui/src/portrait_assistant/neural.rs b/crates/ui-egui/src/portrait_assistant/neural.rs
+new file mode 100644
+index 0000000..565ac95
+--- /dev/null
++++ b/crates/ui-egui/src/portrait_assistant/neural.rs
+@@ -0,0 +1,91 @@
++//! Optional, offline MI-GAN worker. The child receives an RGB crop and a binary mask on stdin.
++use photocraft_doc::Document;
++use photocraft_geom::Rect;
++use std::io::{Read, Write};
++use std::path::PathBuf;
++use std::process::{Command, Stdio};
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::time::{Duration, Instant};
++
++const WORKER: &str = include_str!("migan_worker.py");
++
++pub(super) fn configured() -> bool {
++    std::env::var_os("PHOTOCRAFT_INPAINT_PYTHON").is_some() && std::env::var_os("PHOTOCRAFT_MIGAN_MODEL").is_some()
++}
++
++fn local_file(key: &str) -> Result<PathBuf, String> {
++    std::env::var_os(key).map(PathBuf::from).filter(|p| p.is_absolute() && p.is_file()).ok_or_else(|| format!("Check the local {key} path."))
++}
++
++pub(super) fn infer(doc: &Document, mark: Rect, cancel: &AtomicBool) -> Result<Vec<u8>, String> {
++    if doc.mode != photocraft_color::ColorMode::Rgb || doc.depth != photocraft_color::SampleType::U8 {
++        return Err("Choose Nearby texture for this colour mode or bit depth.".into());
++    }
++    let bounds = doc.bounds();
++    let w = bounds.width().min(512);
++    let h = bounds.height().min(512);
++    let left = (mark.x0 + mark.width() as i32 / 2 - w as i32 / 2).clamp(0, bounds.x1 - w as i32);
++    let top = (mark.y0 + mark.height() as i32 / 2 - h as i32 / 2).clamp(0, bounds.y1 - h as i32);
++    let crop = Rect::from_xywh(left, top, w, h);
++    let pixels = photocraft_compose::render(doc, crop).to_rgba8();
++    let mut input = Vec::with_capacity(24 + (w * h * 3 + mark.width() * mark.height()) as usize);
++    for n in [w, h, (mark.x0 - left) as u32, (mark.y0 - top) as u32, mark.width(), mark.height()] {
++        input.extend_from_slice(&n.to_le_bytes());
++    }
++    for &[r, g, b, _] in pixels.pixels.as_chunks::<4>().0 {
++        input.extend_from_slice(&[r, g, b]);
++    }
++    let selection = doc.selection.as_ref().ok_or("Mark one small blemish.")?;
++    let mut coverage = [0.0; 8];
++    for y in mark.y0..mark.y1 {
++        for x in mark.x0..mark.x1 {
++            selection.read_pixel(x, y, &mut coverage);
++            input.push(u8::from(coverage[0] > 0.0));
++        }
++    }
++    let python = local_file("PHOTOCRAFT_INPAINT_PYTHON")?;
++    let model = local_file("PHOTOCRAFT_MIGAN_MODEL")?;
++    let mut cmd = Command::new(python);
++    cmd.args(["-I", "-B", "-c", WORKER]).arg(model).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
++    #[cfg(windows)]
++    {
++        use std::os::windows::process::CommandExt;
++        cmd.creation_flags(0x08000000);
++    }
++    let mut child = cmd.spawn().map_err(|e| format!("Starting the local model: {e}"))?;
++    let expected = (mark.width() * mark.height() * 3) as usize;
++    let result = (|| {
++        let mut stdin = child.stdin.take().ok_or("Missing inference input pipe")?;
++        let stdout = child.stdout.take().ok_or("Missing inference output pipe")?;
++        std::thread::Builder::new()
++            .name("inpaint-input".into())
++            .spawn(move || {
++                let _ = stdin.write_all(&input);
++            })
++            .map_err(|e| e.to_string())?;
++        let (done, rx) = std::sync::mpsc::channel();
++        std::thread::Builder::new()
++            .name("inpaint-output".into())
++            .spawn(move || {
++                let mut rgb = Vec::with_capacity(expected);
++                let read = stdout.take(expected as u64 + 1).read_to_end(&mut rgb);
++                let _ = done.send(read.map(|_| rgb));
++            })
++            .map_err(|e| e.to_string())?;
++        let deadline = Instant::now() + Duration::from_secs(45);
++        while !cancel.load(Ordering::Acquire) && Instant::now() < deadline {
++            if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
++                if !status.success() {
++                    return Err("Local MI-GAN failed. Check the model checksum and Python environment, or choose Nearby texture.".into());
++                }
++                let rgb = rx.recv_timeout(Duration::from_secs(2)).map_err(|_| "Missing local model output")?.map_err(|e| e.to_string())?;
++                return if rgb.len() == expected { Ok(rgb) } else { Err("Local model returned the wrong patch size.".into()) };
++            }
++            std::thread::sleep(Duration::from_millis(25));
++        }
++        Err("Local model cancelled or timed out.".into())
++    })();
++    let _ = child.kill();
++    let _ = child.wait();
++    result
++}
+diff --git a/crates/ui-egui/src/portrait_assistant/transport.rs b/crates/ui-egui/src/portrait_assistant/transport.rs
+new file mode 100644
+index 0000000..33551d4
+--- /dev/null
++++ b/crates/ui-egui/src/portrait_assistant/transport.rs
+@@ -0,0 +1,306 @@
++//! A text-only stdio client for the Codex app-server. Only a local preview can be requested.
++use serde_json::{Value, json};
++use std::io::{BufRead, BufReader, Read, Write};
++use std::path::PathBuf;
++use std::process::{Child, ChildStdin, Command, Stdio};
++use std::sync::Arc;
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
++use std::time::{Duration, Instant};
++
++type Result<T> = std::result::Result<T, String>;
++const TOOL: &str = "preview_selected_blemish";
++const FRAME_LIMIT: u64 = 4 * 1024 * 1024;
++const INSTRUCTIONS: &str = "You operate the Portrait Assistant in PhotoCraft. You receive text only. Never claim to see a photo. For a request to repair one marked pimple or temporary blemish, call preview_selected_blemish exactly once. The editor uses its selected local repair backend and respects the user's exact selection. If no selection is present, ask the user to mark one small blemish with a marquee or lasso. Keep messages short. Explain that broader or unsupported edits are unavailable in this version. For general advice, answer in text. Only report a local preview after a successful tool result. The person must approve the preview to add a repair layer.";
++
++pub(super) enum Event {
++    Model(String),
++    Delta(String),
++    Preview(Sender<Result<()>>),
++    Done,
++    Failed(String),
++}
++
++pub(super) struct Client {
++    pub events: Receiver<Event>,
++    turns: Sender<(String, bool)>,
++    stop: Arc<AtomicBool>,
++}
++
++impl Client {
++    pub fn start(wake: impl Fn() + Send + 'static) -> Result<Self> {
++        let (out, events) = mpsc::channel();
++        let (turns, input) = mpsc::channel();
++        let stop = Arc::new(AtomicBool::new(false));
++        let cancelled = stop.clone();
++        std::thread::Builder::new()
++            .name("portrait-codex".into())
++            .spawn(move || {
++                let emit = |event| {
++                    let _ = out.send(event);
++                    wake();
++                };
++                let result = run(input, &cancelled, &emit);
++                if let Err(error) = result {
++                    emit(Event::Failed(error));
++                }
++            })
++            .map_err(|e| e.to_string())?;
++        Ok(Self { events, turns, stop })
++    }
++
++    pub fn send(&self, text: String, has_selection: bool) -> Result<()> {
++        self.turns.send((text, has_selection)).map_err(|_| "Codex disconnected. Start a new conversation.".to_owned())
++    }
++}
++
++impl Drop for Client {
++    fn drop(&mut self) {
++        self.stop.store(true, Ordering::Release);
++    }
++}
++
++fn executable() -> Result<PathBuf> {
++    if let Some(path) = std::env::var_os("PHOTOCRAFT_CODEX_BIN").map(PathBuf::from) {
++        return (path.is_absolute() && path.is_file()).then_some(path).ok_or_else(|| "PHOTOCRAFT_CODEX_BIN must point to an installed executable.".into());
++    }
++    let name = if cfg!(windows) { "codex.exe" } else { "codex" };
++    if let Some(path) =
++        std::env::var_os("PATH").and_then(|value| std::env::split_paths(&value).filter(|p| p.is_absolute()).map(|p| p.join(name)).find(|p| p.is_file()))
++    {
++        return Ok(path);
++    }
++    #[cfg(all(windows, target_arch = "x86_64"))]
++    if let Some(path) = std::env::var_os("APPDATA").map(PathBuf::from) {
++        let native = path.join("npm/node_modules/@openai/codex/node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc/bin/codex.exe");
++        if native.is_file() {
++            return Ok(native);
++        }
++    }
++    Err("Install Codex CLI or set PHOTOCRAFT_CODEX_BIN to the full path of its native executable.".into())
++}
++
++struct Server {
++    child: Child,
++    stdin: ChildStdin,
++    frames: Receiver<Result<Value>>,
++    seq: u64,
++}
++
++impl Drop for Server {
++    fn drop(&mut self) {
++        let _ = self.child.kill();
++        let _ = self.child.wait();
++    }
++}
++
++impl Server {
++    fn open() -> Result<Self> {
++        let mut cmd = Command::new(executable()?);
++        cmd.args([
++            "app-server",
++            "--stdio",
++            "--disable",
++            "apps",
++            "--disable",
++            "plugins",
++            "--disable",
++            "hooks",
++            "--disable",
++            "shell_tool",
++            "--disable",
++            "multi_agent",
++            "--disable",
++            "remote_plugin",
++            "-c",
++            "web_search=\"disabled\"",
++            "-c",
++            "project_doc_max_bytes=0",
++        ])
++        .current_dir(std::env::temp_dir())
++        .stdin(Stdio::piped())
++        .stdout(Stdio::piped())
++        .stderr(Stdio::null());
++        #[cfg(windows)]
++        {
++            use std::os::windows::process::CommandExt;
++            cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW for the console app-server.
++        }
++        let mut child = cmd.spawn().map_err(|e| format!("Starting Codex: {e}"))?;
++        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
++            let _ = child.kill();
++            let _ = child.wait();
++            return Err("Codex stdio pipes unavailable".into());
++        };
++        let (tx, frames) = mpsc::sync_channel(8);
++        let server = Self { child, stdin, frames, seq: 0 };
++        std::thread::Builder::new()
++            .name("portrait-codex-stdio".into())
++            .spawn(move || {
++                let mut reader = BufReader::new(stdout);
++                let mut line = Vec::new();
++                loop {
++                    line.clear();
++                    match reader.by_ref().take(FRAME_LIMIT + 1).read_until(b'\n', &mut line) {
++                        Ok(0) => break,
++                        Ok(n) if n as u64 <= FRAME_LIMIT => {
++                            let value = serde_json::from_slice(&line).map_err(|_| "Invalid JSON from Codex".to_owned());
++                            if tx.send(value).is_err() {
++                                break;
++                            }
++                        }
++                        _ => {
++                            let _ = tx.send(Err("Codex returned an unreadable or oversized message.".into()));
++                            break;
++                        }
++                    }
++                }
++            })
++            .map_err(|e| e.to_string())?;
++        Ok(server)
++    }
++
++    fn write(&mut self, value: Value) -> Result<()> {
++        serde_json::to_writer(&mut self.stdin, &value).map_err(|e| e.to_string())?;
++        self.stdin.write_all(b"\n").and_then(|()| self.stdin.flush()).map_err(|e| e.to_string())
++    }
++
++    fn next(&self, stop: &AtomicBool, deadline: Instant) -> Result<Value> {
++        while Instant::now() < deadline && !stop.load(Ordering::Acquire) {
++            match self.frames.recv_timeout(Duration::from_millis(100)) {
++                Ok(value) => return value,
++                Err(RecvTimeoutError::Disconnected) => return Err("Codex closed the connection.".into()),
++                Err(RecvTimeoutError::Timeout) => {}
++            }
++        }
++        Err("Codex request stopped or timed out.".into())
++    }
++
++    fn reject(&mut self, frame: &Value) -> Result<()> {
++        if frame.get("id").is_some() && frame.get("method").is_some() {
++            self.write(json!({"id":frame["id"],"error":{"code":-32601,"message":"This tool is unavailable in PhotoCraft."}}))?;
++        }
++        Ok(())
++    }
++
++    fn request(&mut self, method: &str, params: Value, stop: &AtomicBool) -> Result<Value> {
++        self.seq += 1;
++        self.write(json!({"id":self.seq,"method":method,"params":params}))?;
++        let deadline = Instant::now() + Duration::from_secs(45);
++        loop {
++            let msg = self.next(stop, deadline)?;
++            if msg["id"].as_u64() == Some(self.seq) && msg.get("method").is_none() {
++                return msg.get("result").cloned().ok_or_else(|| format!("{method}: {}", msg["error"]["message"].as_str().unwrap_or("Codex request failed")));
++            }
++            self.reject(&msg)?;
++        }
++    }
++
++    fn inventory(&mut self, thread: Option<&str>, stop: &AtomicBool) -> Result<Vec<Value>> {
++        let mut rows = Vec::new();
++        let mut cursor = Value::Null;
++        for _ in 0..16 {
++            let r = self.request("mcpServerStatus/list", json!({"threadId":thread,"cursor":cursor,"limit":8,"detail":"toolsAndAuthOnly"}), stop)?;
++            rows.extend(r["data"].as_array().ok_or("Invalid Codex tool inventory")?.iter().cloned());
++            cursor = r["nextCursor"].clone();
++            if cursor.is_null() {
++                return Ok(rows);
++            }
++        }
++        Err("Could not verify all configured MCP servers.".into())
++    }
++
++    fn connect(&mut self, stop: &AtomicBool) -> Result<(String, String)> {
++        self.request("initialize", json!({"clientInfo":{"name":"photocraft_portrait","version":"0.1"},"capabilities":{"experimentalApi":true}}), stop)?;
++        self.write(json!({"method":"initialized"}))?;
++        let mut disabled = serde_json::Map::new();
++        for entry in self.inventory(None, stop)? {
++            disabled.insert(entry["name"].as_str().ok_or("Missing MCP name")?.into(), json!({"enabled":false}));
++        }
++        let session = self.request(
++            "thread/start",
++            json!({
++                "ephemeral":true, "cwd":std::env::temp_dir(), "approvalPolicy":"never", "sandbox":"read-only",
++                "environments":[], "selectedCapabilityRoots":[], "baseInstructions":INSTRUCTIONS,
++                "config":{"mcp_servers":disabled}, "dynamicTools":[{"type":"function","name":TOOL,
++                    "description":"Prepare a local, undoable spot-healing preview for one marked blemish. Changes require the user's approval.",
++                    "inputSchema":{"type":"object","properties":{},"additionalProperties":false}}]
++            }),
++            stop,
++        )?;
++        let thread = session["thread"]["id"].as_str().ok_or("Missing Codex thread id")?;
++        if session["thread"]["environments"].as_array().is_none_or(|v| !v.is_empty())
++            || self.inventory(Some(thread), stop)?.iter().any(|v| v["runtimeStatus"] != "disabled")
++        {
++            return Err("Codex exposed additional tools. The portrait session was closed before sending your message.".into());
++        }
++        Ok((thread.to_owned(), session["model"].as_str().unwrap_or("Codex").to_owned()))
++    }
++}
++
++fn run(input: Receiver<(String, bool)>, stop: &AtomicBool, emit: &impl Fn(Event)) -> Result<()> {
++    let mut server = Server::open()?;
++    let (thread, model) = server.connect(stop)?;
++    emit(Event::Model(model));
++    while let Ok((message, selected)) = input.recv() {
++        if stop.load(Ordering::Acquire) {
++            break;
++        }
++        let text = format!("Local editor reports a small selection: {selected}.\nUser request: {message}");
++        let turn = server.request("turn/start", json!({"threadId":thread,"environments":[],"effort":"low","input":[{"type":"text","text":text}]}), stop)?;
++        let id = turn["turn"]["id"].as_str().ok_or("Missing Codex turn id")?;
++        let deadline = Instant::now() + Duration::from_secs(120);
++        let mut previewed = false;
++        let mut received = 0usize;
++        loop {
++            let msg = server.next(stop, deadline)?;
++            let p = &msg["params"];
++            if p["threadId"] != thread {
++                server.reject(&msg)?;
++                continue;
++            }
++            match msg["method"].as_str() {
++                Some("item/agentMessage/delta") if p["turnId"] == id => {
++                    let delta = p["delta"].as_str().unwrap_or_default();
++                    received += delta.len();
++                    if received > 32_768 {
++                        return Err("Codex's reply exceeded the chat limit.".into());
++                    }
++                    emit(Event::Delta(delta.to_owned()));
++                }
++                Some("item/tool/call") if p["turnId"] == id && p["tool"] == TOOL && p["arguments"] == json!({}) => {
++                    let result = if previewed || !selected {
++                        Err("Mark one small blemish before requesting its preview.".into())
++                    } else {
++                        previewed = true;
++                        let (answer, rx) = mpsc::channel();
++                        emit(Event::Preview(answer));
++                        loop {
++                            match rx.recv_timeout(Duration::from_millis(100)) {
++                                Ok(result) => break result,
++                                Err(RecvTimeoutError::Timeout) if !stop.load(Ordering::Acquire) && Instant::now() < deadline => {}
++                                _ => return Err("The local preview was cancelled.".into()),
++                            }
++                        }
++                    };
++                    let ok = result.is_ok();
++                    // Only text status reaches the planning model.
++                    let status = result.map_or_else(
++                        |_| "Preview unavailable. Check the selection and current document.",
++                        |()| "Local preview ready for the user to approve or reject.",
++                    );
++                    server.write(json!({"id":msg["id"],"result":{"success":ok,"contentItems":[{"type":"inputText","text":status}]}}))?;
++                }
++                Some("turn/completed") if p["turn"]["id"] == id => {
++                    if p["turn"]["status"] != "completed" {
++                        return Err(p["turn"]["error"]["message"].as_str().unwrap_or("Codex turn interrupted.").to_owned());
++                    }
++                    emit(Event::Done);
++                    break;
++                }
++                _ => server.reject(&msg)?,
++            }
++        }
++    }
++    Ok(())
++}
+diff --git a/docs/portrait-assistant.md b/docs/portrait-assistant.md
+new file mode 100644
+index 0000000..c4d23c9
+--- /dev/null
++++ b/docs/portrait-assistant.md
+@@ -0,0 +1,41 @@
++# Portrait Assistant
++
++Open a portrait, zoom in, and use the Elliptical Marquee or Lasso tool to select one temporary blemish. Include the spot and its immediate edge. Open **Window → Portrait Assistant**. Enter “Remove the pimple I selected and keep the surrounding skin texture natural” or use the example in the panel.
++
++Compare the two enlarged crops. **Apply repair** adds one **Blemish repair** layer at the original document resolution. Reduce its opacity to soften the result. **Discard preview** closes the proposal. **Edit → Undo** reverses an applied repair. Choose **File → Save As** with a new filename to keep an editable layered copy, or export a separate image.
++
++## What runs where
++
++- PhotoCraft keeps the photograph, coordinates, selection, crop, preview and repair pixels on the computer. The signed-in Codex service receives the typed instruction, whether a suitable selection exists, and the success or failure of the preview. The model can request one preview and has no file or image-upload tool in this panel.
++- The native panel starts the installed Codex CLI through its stdio app-server. Replies stream into a session that stays open across turns. **Stop** cancels a running request. **Clear chat** starts over. Closing PhotoCraft ends the session.
++- For an opaque 8-bit RGB area, the optional MI-GAN backend renders up to 512 × 512 surrounding pixels and passes a binary mask to a separate, local ONNX Runtime process. It returns RGB values for the marked area. PhotoCraft composites them through the original selection, including feathering. The panel uses the CPU provider to keep GPU memory available to the editor.
++- **Use native nearby texture** selects PhotoCraft’s spot-healing algorithm. This also works on higher-bit-depth documents. Both backends limit the selection to 96 × 96 pixels. Changing the document or selection invalidates its preview.
++
++The first editing tool handles one manually marked blemish. Automatic facial-feature localization, dry-lip corrections and multi-region portrait instructions are subsequent development work.
++
++## Development setup on Windows
++
++Build the native editor and CLI from this checkout using the upstream Windows prerequisites. Install and sign in to the official Codex CLI with its normal login flow. This integration was exercised with Codex CLI 0.167.1. If the executable is outside PATH or the usual x64 npm install, set `PHOTOCRAFT_CODEX_BIN` to the absolute path of the native executable.
++
++```powershell
++cargo build --locked -p photocraft -p photocraft-cli
++cargo test --locked -p photocraft-engine --lib portrait_
++cargo test --locked -p photocraft-ui-egui --lib portrait_assistant
++```
++
++For neural inpainting, use a dedicated Python 3.13 environment and the authors' **MI-GAN 512 Places2 ONNX pipeline v2**. The tested CPU packages were NumPy 2.5.5 and ONNX Runtime 1.32.0. The model file is 28,079,181 bytes with SHA-256 `6f1f3530a1a2324b19752018ce756088b07973cda8d7d890034ace5c8a48c40b`. The worker checks it before inference. [Model and download](https://github.com/Picsart-AI-Research/MI-GAN#for-developers)
++
++```powershell
++python -m venv .portrait-inference
++& .\.portrait-inference\Scripts\python.exe -m pip install numpy==2.5.5 onnxruntime==1.32.0
++$env:PHOTOCRAFT_INPAINT_PYTHON = (Resolve-Path .\.portrait-inference\Scripts\python.exe).Path
++$env:PHOTOCRAFT_MIGAN_MODEL = (Resolve-Path .\migan_pipeline_v2.onnx).Path
++```
++
++Set `PHOTOCRAFT_CONFIG_DIR`, `CRAFT_MCP_DIR` and `CRAFT_FLAGS_FILE` to dedicated development paths and start `photocraft.exe --new-instance`. The Windows development launcher supplied with this checkout sets those paths and the local inference paths automatically.
++
++The following opt-in test sends a short, synthetic text instruction to the signed-in Codex service and verifies preview, apply and undo on a generated document. With the inference paths set, it also exercises the separate model process.
++
++```powershell
++cargo test --locked -p photocraft-ui-egui --lib live_codex_proposes_a_real_local_preview_before_any_edit -- --ignored
++```

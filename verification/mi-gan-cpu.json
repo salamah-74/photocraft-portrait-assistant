@@ -1,0 +1,20 @@
+{
+  "model": "migan_pipeline_v2.onnx",
+  "sha256": "6f1f3530a1a2324b19752018ce756088b07973cda8d7d890034ace5c8a48c40b",
+  "provider": [
+    "CPUExecutionProvider"
+  ],
+  "onnxruntime": "1.32.0",
+  "model_bytes": 28079181,
+  "input_hw": [
+    512,
+    512
+  ],
+  "masked_pixels": 49,
+  "changed_outside": 0,
+  "mean_absolute_error_before": 16.632183908045977,
+  "mean_absolute_error_after": 8.827586206896552,
+  "seconds": 0.5415405000094324,
+  "initial_process_rss_mib": 68.56640625,
+  "process_peak_working_set_mib": 483.58203125
+}

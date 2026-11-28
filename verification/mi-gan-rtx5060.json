@@ -1,0 +1,25 @@
+{
+  "runtime": "1.24.4",
+  "nvidia_dxgi_adapter": 0,
+  "node_events": {
+    "DmlExecutionProvider": 1688,
+    "CPUExecutionProvider": 76
+  },
+  "input_hw": [
+    512,
+    512
+  ],
+  "mask_pixels": 49,
+  "outside_pixels_changed": 0,
+  "local_gpu_usage_before_mib": 0.0,
+  "sampled_process_local_gpu_peak_mib": 639.7421875,
+  "sample_interval_target_ms": 10,
+  "samples": 414,
+  "seconds_each": [
+    6.19694769999478,
+    0.07974360001389869,
+    0.08275039997533895,
+    0.07381119998171926
+  ],
+  "process_peak_working_set_mib": 452.734375
+}

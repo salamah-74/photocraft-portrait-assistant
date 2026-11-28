@@ -1,0 +1,33 @@
+{
+  "source_exe": "../Windows/photocraft.exe",
+  "pixels_changed": 80,
+  "original_hash_unchanged": true,
+  "undo_exact": true,
+  "dimensions": [
+    512,
+    512
+  ],
+  "mae_before": 16.632183908045977,
+  "mae_after": 9.218390804597702,
+  "changed_outside_target": 0,
+  "live_mcp_inspect": true,
+  "live_mcp_brightness_contrast": true,
+  "lighting_undo_exact": true,
+  "window_closed_normally": true,
+  "branch": "feature/codex-portrait-retouch",
+  "commit": "bcd29e98a8edd24eecef3e8b5a55b21a63980ccf",
+  "desktop_sha256": "3a919dfc61d5d345a9743833488774580f6e3cb4ec91aa80f29d94dd498654f9",
+  "cli_sha256": "2dd05fcfedec02a99011459c939e09b8566281fd87f9a7684493cba323bb1158",
+  "input_sha256": "25f1540ba9062dd6ba1bdb079b92899d4895dc684e559f521f11b0230e9fdfec",
+  "model_sha256": "6f1f3530a1a2324b19752018ce756088b07973cda8d7d890034ace5c8a48c40b",
+  "backend": "local MI-GAN 512 ONNX, CPUExecutionProvider",
+  "planner": "signed-in Codex app-server, text-only dynamic tool",
+  "artificial_defect_pixels": 29,
+  "ellipse_bbox": [
+    192,
+    116,
+    202,
+    126
+  ],
+  "fixture_credit": "NASA / scikit-image astronaut with one synthetic cheek blemish"
+}
